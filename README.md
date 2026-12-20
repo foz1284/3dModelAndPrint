@@ -90,8 +90,16 @@ In a second terminal, run:
 
 ```bash
 source .venv/bin/activate
-BASE_URL=http://localhost:8080 AGENT_API_KEY=change-this-to-a-secret-long-random-string python3 agent/laptop_agent.py
+python3 agent/laptop_agent.py
 ```
+
+On Windows:
+
+```powershell
+.\.venv\Scripts\python agent/laptop_agent.py
+```
+
+The agent reads the same `.env` file as the web app, so `AGENT_API_KEY` stays in sync.
 
 This runs the laptop automation service, which:
 - polls the web app for new jobs
@@ -137,6 +145,53 @@ prusaslicer /path/to/model.stl --output /path/to/output.gcode
 ```
 
 If they are not installed, the app falls back to placeholder STL/G-code files so the workflow still runs for local testing.
+
+FreeCAD's installer on Windows does not add `freecadcmd` to `PATH`. The agent looks in `Program Files\FreeCAD*\bin` automatically, or you can point it at a specific install:
+
+```env
+FREECAD_CMD=C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe
+```
+
+PrusaSlicer is found the same way (`Program Files\Prusa3D\PrusaSlicer*`), or set `PRUSASLICER_CMD`. Tell it which printer, print and filament profiles to slice with, using the names exactly as they appear in PrusaSlicer's top-right dropdowns:
+
+```env
+PRUSASLICER_PRINTER_PROFILE=Original Prusa MK4 Input Shaper 0.4 nozzle
+PRUSASLICER_PRINT_PROFILE=0.20mm SPEED @MK4IS 0.4
+PRUSASLICER_MATERIAL_PROFILE=Prusament PLA @PGIS
+```
+
+Your own saved presets work too. For full control, export a config from PrusaSlicer (File > Export > Export Config) and set `PRUSASLICER_CONFIG` to that `.ini`; it is applied on top of the profiles. Without any profile, PrusaSlicer slices with generic defaults that will not match your printer. Profiles that use binary G-code (MK4, XL, MINI) produce `output.bgcode`. Keep `PRINTER_BED_X/Y/Z` in line with your printer so oversized designs are rejected before slicing.
+
+### AI model generation (Azure OpenAI)
+
+Without Azure OpenAI the agent produces a placeholder block. To generate models from the prompt:
+
+1. Create an Azure OpenAI resource and deploy a strong coding model (for example a GPT-4.1 or newer deployment).
+2. Fill in `.env`:
+
+```env
+AZURE_OPENAI_ENDPOINT=https://<resource-name>.openai.azure.com
+AZURE_OPENAI_API_KEY=<key>
+AZURE_OPENAI_DEPLOYMENT=<deployment-name>
+```
+
+3. Restart the agent. Its startup log should say `Azure OpenAI: configured`.
+
+For each job the agent asks the model for a FreeCAD script, checks it, runs it in `freecadcmd`, and validates the result (valid closed solid, non-zero volume, fits the `PRINTER_BED_*` build volume). Failures are sent back to the model for repair, up to `MODEL_MAX_ATTEMPTS` times. Revisions send the previous script plus the change request so the model edits rather than starts over.
+
+Each successful model is uploaded to the web app as STL, STEP, the FreeCAD script, and three PNG previews; the web page also has an interactive 3D viewer. Every attempt is kept under `workspace/<job-id>/v<n>/` for debugging.
+
+Generated scripts are influenced by whatever users type into the web app, so they are treated as untrusted: only `math`, `Part` and a few FreeCAD types may be used, file and document access is blocked, and the script runs with restricted builtins (`agent/code_safety.py`, `agent/freecad_harness.py`). This is defence in depth, not a full sandbox. Keep the web app private or add login before exposing it to the internet.
+
+### Printing via Prusa Connect
+
+Set `PRUSA_CONNECT_API_KEY` to your printer's Prusa Connect API key. In Prusa Connect open the printer, go to **Settings**, and use **Add printer to PrusaSlicer** to show it; if you already send prints from PrusaSlicer through a "PrusaConnect" physical printer, it is the same key. After slicing, the agent uploads the file and, with `PRUSA_CONNECT_AUTO_START=true`, starts the print immediately. Set it to `false` to upload only and start from Connect or the printer.
+
+Things to know:
+- Auto start means an approved design starts printing straight away. Keep the bed clear and the profile's filament loaded whenever the agent is running.
+- This key-based API can upload and start prints but cannot read printer state, so there is no pre-flight readiness check and the web app shows `printing` without live progress. Follow progress in Prusa Connect.
+- Placeholder models (no Azure OpenAI) and placeholder G-code (no PrusaSlicer) are never sent to the printer.
+- The upload uses the same legacy Connect API as PrusaSlicer's API-key physical printers. It is not officially documented and could change.
 
 ## 10) Azure deployment setup
 

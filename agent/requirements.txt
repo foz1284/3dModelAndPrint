@@ -1,2 +1,5 @@
 requests>=2.32.0
 azure-storage-blob>=12.24.0
+python-dotenv>=1.0.1
+numpy>=1.26.0
+matplotlib>=3.8.0

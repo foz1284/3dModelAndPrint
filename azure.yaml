@@ -1,13 +1,12 @@
-FROM node:20-alpine
-
-WORKDIR /app
-
-COPY package*.json ./
-RUN npm install --omit=dev
-
-COPY . .
-
-ENV PORT=8080
-EXPOSE 8080
-
-CMD ["npm", "start"]
+name: 3d-model-and-print
+metadata:
+  template: 3d-model-and-print@0.0.1
+infra:
+  provider: bicep
+  path: infra
+  module: main
+services:
+  web:
+    project: .
+    language: js
+    host: appservice

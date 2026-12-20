@@ -147,3 +147,10 @@ vite.config.ts.timestamp-*
 
 # Turbo Repo
 .turbo
+
+# App runtime data
+data/
+workspace/
+.venv/
+__pycache__/
+.azure/

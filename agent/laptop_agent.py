@@ -1,389 +1,403 @@
-const express = require('express');
-const fs = require('fs');
-const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
-require('dotenv').config();
+#!/usr/bin/env python3
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
 
-const app = express();
-const PORT = Number(process.env.PORT || 8080);
-const AGENT_API_KEY = process.env.AGENT_API_KEY || 'dev-local-agent-key';
-const DEFAULT_REQUIRE_APPROVALS = process.env.REQUIRE_APPROVALS !== 'false';
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_PATH = path.join(DATA_DIR, 'jobs.db');
+import requests
+from azure.storage.blob import BlobServiceClient
+from dotenv import load_dotenv
 
-const publicDir = path.join(__dirname, 'public');
+load_dotenv(Path(__file__).resolve().parent.parent / '.env')
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+import model_generator  # noqa: E402
+from renderer import render_previews  # noqa: E402
+
+BASE_URL = os.environ.get('BASE_URL', 'http://localhost:8080').rstrip('/')
+AGENT_ID = os.environ.get('AGENT_ID', 'laptop-agent')
+AGENT_KEY = os.environ.get('AGENT_API_KEY', 'dev-local-agent-key')
+WORKSPACE = Path(os.environ.get('WORKSPACE', './workspace')).resolve()
+WORKSPACE.mkdir(parents=True, exist_ok=True)
+
+ARTIFACT_CONTENT_TYPES = {
+    '.stl': 'model/stl',
+    '.step': 'model/step',
+    '.png': 'image/png',
+    '.gcode': 'text/x-gcode',
+    '.bgcode': 'application/octet-stream',
+    '.py': 'text/x-python',
 }
 
-function openDb() {
-  ensureDataDir();
-  return new sqlite3.Database(DB_PATH);
-}
 
-function runSql(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function onRun(err) {
-      if (err) {
-        reject(err);
-      } else {
-        resolve({ lastID: this.lastID, changes: this.changes });
-      }
-    });
-  });
-}
+def log(message: str):
+    print(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] {message}', flush=True)
 
-function getSql(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) reject(err);
-      else resolve(row || null);
-    });
-  });
-}
 
-function allSql(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows || []);
-    });
-  });
-}
+def get_json(url: str):
+    response = requests.get(url, headers={'x-agent-key': AGENT_KEY}, timeout=30)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
 
-async function initializeDb() {
-  const db = openDb();
-  await runSql(db, `
-    CREATE TABLE IF NOT EXISTS jobs (
-      id TEXT PRIMARY KEY,
-      prompt TEXT NOT NULL,
-      status TEXT NOT NULL,
-      require_approval INTEGER NOT NULL,
-      approval_mode TEXT NOT NULL,
-      summary TEXT,
-      model_url TEXT,
-      render_images TEXT,
-      gcode_url TEXT,
-      print_job_id TEXT,
-      approved INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      agent TEXT,
-      revisions TEXT DEFAULT '[]'
+
+def post_json(url: str, payload: dict):
+    response = requests.post(url, headers={'x-agent-key': AGENT_KEY}, json=payload, timeout=120)
+    if response.status_code >= 400:
+        raise RuntimeError(f'{response.status_code}: {response.text}')
+    return response.json()
+
+
+def update_job(job_id: str, payload: dict):
+    return post_json(f'{BASE_URL}/api/agent/jobs/{job_id}/update', {'agent': AGENT_ID, **payload})
+
+
+def upload_artifact(job_id: str, file_path: Path, name: str | None = None) -> str:
+    name = name or file_path.name
+    content_type = ARTIFACT_CONTENT_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
+    response = requests.post(
+        f'{BASE_URL}/api/agent/jobs/{job_id}/artifacts/{name}',
+        headers={'x-agent-key': AGENT_KEY, 'Content-Type': content_type},
+        data=file_path.read_bytes(),
+        timeout=300,
     )
-  `);
-  db.close();
-}
+    if response.status_code >= 400:
+        raise RuntimeError(f'Artifact upload failed ({response.status_code}): {response.text}')
+    return f'{response.json()["url"]}?v={int(time.time())}'
 
-function parseJsonField(value) {
-  if (!value) return [];
-  try {
-    return JSON.parse(value);
-  } catch (error) {
-    return [];
-  }
-}
 
-function serializeJsonData(value) {
-  return JSON.stringify(value || []);
-}
+def job_dir(job_id: str) -> Path:
+    path = WORKSPACE / job_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
-function generateId() {
-  return `job-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-}
 
-function requireAgentKey(req, res, next) {
-  const key = req.header('x-agent-key');
-  const expected = AGENT_API_KEY;
+def current_dir(job_id: str) -> Path:
+    path = job_dir(job_id) / 'current'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
-  if (!expected) {
-    return next();
-  }
 
-  if (!key || key !== expected) {
-    return res.status(401).json({ error: 'Missing or invalid agent key.' });
-  }
+def should_require_approval(job: dict) -> bool:
+    if 'requireApproval' in job:
+        return bool(job.get('requireApproval'))
+    return job.get('mode', 'approval') != 'one-shot'
 
-  return next();
-}
 
-async function getJobs() {
-  const db = openDb();
-  const rows = await allSql(db, 'SELECT * FROM jobs ORDER BY created_at DESC');
-  db.close();
+def archive_to_blob(file_path: Path, blob_name: str):
+    connection_string = os.environ.get('AZURE_STORAGE_CONNECTION_STRING')
+    if not connection_string:
+        return
 
-  return rows.map((row) => ({
-    id: row.id,
-    prompt: row.prompt,
-    status: row.status,
-    requireApproval: Boolean(row.require_approval),
-    mode: row.approval_mode,
-    summary: row.summary,
-    modelUrl: row.model_url,
-    renderImages: parseJsonField(row.render_images),
-    gcodeUrl: row.gcode_url,
-    printJobId: row.print_job_id,
-    approved: Boolean(row.approved),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    agent: row.agent,
-    revisions: parseJsonField(row.revisions),
-    approvalHistory: []
-  }));
-}
+    service = BlobServiceClient.from_connection_string(connection_string)
+    container_client = service.get_container_client(os.environ.get('AZURE_STORAGE_CONTAINER', 'artifacts'))
+    container_client.create_container(exist_ok=True)
+    with open(file_path, 'rb') as handle:
+        container_client.upload_blob(name=blob_name, data=handle, overwrite=True)
 
-async function getJobById(id) {
-  const db = openDb();
-  const row = await getSql(db, 'SELECT * FROM jobs WHERE id = ?', [id]);
-  db.close();
 
-  if (!row) return null;
+def find_freecad() -> str | None:
+    configured = os.environ.get('FREECAD_CMD')
+    if configured:
+        return configured if Path(configured).exists() else shutil.which(configured)
 
-  return {
-    id: row.id,
-    prompt: row.prompt,
-    status: row.status,
-    requireApproval: Boolean(row.require_approval),
-    mode: row.approval_mode,
-    summary: row.summary,
-    modelUrl: row.model_url,
-    renderImages: parseJsonField(row.render_images),
-    gcodeUrl: row.gcode_url,
-    printJobId: row.print_job_id,
-    approved: Boolean(row.approved),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    agent: row.agent,
-    revisions: parseJsonField(row.revisions),
-    approvalHistory: []
-  };
-}
+    found = shutil.which('freecadcmd')
+    if found:
+        return found
 
-async function createJobRecord(prompt, opts = {}) {
-  const now = new Date().toISOString();
-  const requireApproval = typeof opts.requireApproval === 'boolean' ? opts.requireApproval : DEFAULT_REQUIRE_APPROVALS;
-  const mode = opts.mode || (requireApproval ? 'approval' : 'one-shot');
-  const id = generateId();
+    if sys.platform == 'win32':
+        program_dirs = [os.environ.get('ProgramFiles'), os.environ.get('LOCALAPPDATA')]
+        candidates = []
+        for base in filter(None, program_dirs):
+            candidates.extend(Path(base).glob('FreeCAD*/bin/freecadcmd.exe'))
+            candidates.extend(Path(base).glob('Programs/FreeCAD*/bin/freecadcmd.exe'))
+        if candidates:
+            return str(sorted(candidates)[-1])
 
-  const db = openDb();
-  await runSql(db, `
-    INSERT INTO jobs (
-      id, prompt, status, require_approval, approval_mode, summary,
-      model_url, render_images, gcode_url, print_job_id, approved,
-      created_at, updated_at, agent, revisions
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [
-    id,
-    prompt,
-    'queued',
-    requireApproval ? 1 : 0,
-    mode,
-    'Queued for the laptop agent.',
-    null,
-    '[]',
-    null,
-    null,
-    0,
-    now,
-    now,
-    null,
-    '[]'
-  ]);
-  db.close();
+    return None
 
-  return getJobById(id);
-}
 
-async function saveJobUpdate(id, payload) {
-  const existing = await getJobById(id);
-  if (!existing) return null;
+def latest_revision(job: dict) -> str | None:
+    revisions = job.get('revisions') or []
+    if job.get('status') == 'needs_revision' and revisions:
+        return revisions[-1].get('prompt')
+    return None
 
-  const next = {
-    ...existing,
-    ...payload,
-    updatedAt: new Date().toISOString(),
-    renderImages: Array.isArray(payload.renderImages) ? payload.renderImages : existing.renderImages,
-    revisions: Array.isArray(payload.revisions) ? payload.revisions : existing.revisions
-  };
 
-  const db = openDb();
-  await runSql(db, `
-    UPDATE jobs SET
-      status = ?,
-      require_approval = ?,
-      approval_mode = ?,
-      summary = ?,
-      model_url = ?,
-      render_images = ?,
-      gcode_url = ?,
-      print_job_id = ?,
-      approved = ?,
-      updated_at = ?,
-      agent = ?,
-      revisions = ?
-    WHERE id = ?
-  `, [
-    next.status,
-    next.requireApproval ? 1 : 0,
-    next.mode || (next.requireApproval ? 'approval' : 'one-shot'),
-    next.summary,
-    next.modelUrl || null,
-    serializeJsonData(next.renderImages),
-    next.gcodeUrl || null,
-    next.printJobId || null,
-    next.approved ? 1 : 0,
-    next.updatedAt,
-    next.agent || null,
-    serializeJsonData(next.revisions),
-    id
-  ]);
-  db.close();
+def generate_model(job: dict) -> dict:
+    """Build the model for a job and publish it to the job's `current` folder."""
+    freecad = find_freecad()
+    if not freecad:
+        raise model_generator.GenerationError('FreeCAD not found. Install FreeCAD or set FREECAD_CMD.')
 
-  return getJobById(id);
-}
+    out_dir = current_dir(job['id'])
+    revision = latest_revision(job)
+    previous_code_path = out_dir / 'model_code.py'
+    previous_code = previous_code_path.read_text(encoding='utf-8') if previous_code_path.exists() else None
+    prompt = job.get('prompt', '')
+    if revision and not previous_code:
+        prompt = f'{prompt}\n\nAdditional requirements: {revision}'
+        revision = None
 
-app.use(express.json({ limit: '20mb' }));
-app.use(express.static(publicDir));
+    version = len(job.get('revisions') or []) + 1
+    result = model_generator.generate(
+        prompt,
+        job_dir(job['id']) / f'v{version}',
+        freecad,
+        log,
+        revision=revision,
+        previous_code=previous_code,
+    )
 
-app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    service: '3dModelAndPrint',
-    requireApprovals: DEFAULT_REQUIRE_APPROVALS,
-    apiKeyConfigured: Boolean(AGENT_API_KEY),
-    timestamp: new Date().toISOString()
-  });
-});
+    for stale in out_dir.glob('*'):
+        if stale.is_file():
+            stale.unlink()
+    shutil.copy2(result.stl_path, out_dir / 'model.stl')
+    if result.step_path and result.step_path.exists():
+        shutil.copy2(result.step_path, out_dir / 'model.step')
+    (out_dir / 'model_code.py').write_text(result.code, encoding='utf-8')
 
-app.get('/api/jobs', async (req, res) => {
-  const jobs = await getJobs();
-  res.json(jobs);
-});
+    size = result.report.get('size_mm')
+    size_text = f' Size: {size[0]} x {size[1]} x {size[2]} mm.' if size else ''
+    attempts_text = f' (attempt {result.attempts})' if result.attempts > 1 else ''
+    return {'summary': f'{result.summary}{size_text}{attempts_text}', 'dir': out_dir}
 
-app.post('/api/jobs', async (req, res) => {
-  const prompt = String(req.body?.prompt || '').trim();
-  if (!prompt) {
-    return res.status(400).json({ error: 'A prompt is required.' });
-  }
 
-  const requireApproval = typeof req.body?.requireApproval === 'boolean'
-    ? req.body.requireApproval
-    : (req.body?.approvalMode === 'one-shot' ? false : DEFAULT_REQUIRE_APPROVALS);
+def publish_model(job_id: str, out_dir: Path) -> dict:
+    previews = render_previews(str(out_dir / 'model.stl'), out_dir)
+    payload = {
+        'modelUrl': upload_artifact(job_id, out_dir / 'model.stl'),
+        'renderImages': [upload_artifact(job_id, path) for path in previews],
+    }
+    for extra in ('model.step', 'model_code.py'):
+        if (out_dir / extra).exists():
+            upload_artifact(job_id, out_dir / extra)
+    return payload
 
-  const job = await createJobRecord(prompt, {
-    requireApproval,
-    mode: req.body?.approvalMode || (requireApproval ? 'approval' : 'one-shot')
-  });
 
-  res.status(201).json(job);
-});
+def find_prusaslicer() -> str | None:
+    configured = os.environ.get('PRUSASLICER_CMD')
+    if configured:
+        return configured if Path(configured).exists() else shutil.which(configured)
 
-app.get('/api/jobs/:id', async (req, res) => {
-  const job = await getJobById(req.params.id);
-  if (!job) {
-    return res.status(404).json({ error: 'Job not found.' });
-  }
-  res.json(job);
-});
+    found = shutil.which('prusa-slicer-console') or shutil.which('prusa-slicer') or shutil.which('prusaslicer')
+    if found:
+        return found
 
-app.post('/api/jobs/:id/approve', async (req, res) => {
-  const existing = await getJobById(req.params.id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Job not found.' });
-  }
+    if sys.platform == 'win32':
+        for base in filter(None, [os.environ.get('ProgramFiles'), os.environ.get('LOCALAPPDATA')]):
+            candidates = sorted(Path(base).glob('Prusa3D/PrusaSlicer*/prusa-slicer-console.exe'))
+            if candidates:
+                return str(candidates[-1])
 
-  const updated = await saveJobUpdate(req.params.id, {
-    status: 'approved',
-    approved: true,
-    requireApproval: false,
-    mode: 'approval',
-    summary: 'Approved by the user. Ready to export and slice.'
-  });
+    return None
 
-  res.json(updated);
-});
 
-app.post('/api/jobs/:id/iterate', async (req, res) => {
-  const existing = await getJobById(req.params.id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Job not found.' });
-  }
+def slicer_profile_args() -> list[str]:
+    args = []
+    for option, variable in (
+        ('--printer-profile', 'PRUSASLICER_PRINTER_PROFILE'),
+        ('--print-profile', 'PRUSASLICER_PRINT_PROFILE'),
+        ('--material-profile', 'PRUSASLICER_MATERIAL_PROFILE'),
+    ):
+        if os.environ.get(variable):
+            args += [option, os.environ[variable]]
+    if os.environ.get('PRUSASLICER_CONFIG'):
+        args += ['--load', os.environ['PRUSASLICER_CONFIG']]
+    return args
 
-  const prompt = String(req.body?.prompt || '').trim();
-  if (!prompt) {
-    return res.status(400).json({ error: 'A revision request is required.' });
-  }
 
-  const revisions = Array.isArray(existing.revisions) ? existing.revisions : [];
-  revisions.push({ prompt, createdAt: new Date().toISOString() });
+def export_gcode(job: dict, model_path: Path) -> Path:
+    out_dir = job_dir(job['id'])
+    for stale in ('output.gcode', 'output.bgcode'):
+        (out_dir / stale).unlink(missing_ok=True)
+    gcode_path = out_dir / 'output.gcode'
 
-  const updated = await saveJobUpdate(req.params.id, {
-    status: 'needs_revision',
-    summary: 'User requested a revision. The laptop agent will revise the design.',
-    revisions
-  });
+    slicer = find_prusaslicer()
+    if not slicer:
+        log('PrusaSlicer not found (set PRUSASLICER_CMD); writing placeholder G-code.')
+        gcode_path.write_text('; placeholder gcode for local development\nG28\nG1 Z10\n', encoding='utf-8')
+        return gcode_path
 
-  res.json(updated);
-});
+    profile_args = slicer_profile_args()
+    if not profile_args:
+        log('No PrusaSlicer printer profile configured; slicing with generic defaults, which may not suit your printer.')
 
-app.post('/api/jobs/:id/trigger-print', async (req, res) => {
-  const existing = await getJobById(req.params.id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Job not found.' });
-  }
+    log(f'Running PrusaSlicer for {job["id"]}')
+    try:
+        result = subprocess.run(
+            [slicer, *profile_args, '--export-gcode', str(model_path), '--output', str(gcode_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=int(os.environ.get('PRUSASLICER_TIMEOUT_SECONDS', '600')),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('PrusaSlicer timed out.') from exc
 
-  const updated = await saveJobUpdate(req.params.id, {
-    status: 'exporting',
-    summary: 'Approved model is being exported and sliced for printing.'
-  });
+    if result.returncode != 0 or not gcode_path.exists():
+        output = '\n'.join(line for line in (result.stdout + result.stderr).splitlines() if 'incorrect keys' not in line)
+        raise RuntimeError(f'PrusaSlicer failed (exit {result.returncode}): {output[-800:]}')
 
-  res.json(updated);
-});
+    # Profiles with binary_gcode enabled (MK4, XL, MINI...) write bgcode regardless of the
+    # requested extension, and printers reject binary files named .gcode.
+    with open(gcode_path, 'rb') as handle:
+        is_binary = handle.read(4) == b'GCDE'
+    if is_binary:
+        gcode_path = gcode_path.rename(out_dir / 'output.bgcode')
 
-app.get('/api/agent/jobs/next', requireAgentKey, async (req, res) => {
-  const statuses = (req.query.status || 'queued,needs_revision').split(',').map((value) => value.trim()).filter(Boolean);
-  const jobs = await getJobs();
-  const next = jobs.find((job) => statuses.includes(job.status));
-  res.json(next || null);
-});
+    return gcode_path
 
-app.post('/api/agent/jobs/:id/update', requireAgentKey, async (req, res) => {
-  const existing = await getJobById(req.params.id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Job not found.' });
-  }
 
-  const payload = req.body || {};
-  const next = {
-    ...existing,
-    status: payload.status || existing.status,
-    summary: payload.summary || existing.summary,
-    modelUrl: payload.modelUrl || existing.modelUrl,
-    renderImages: Array.isArray(payload.renderImages) ? payload.renderImages : existing.renderImages,
-    gcodeUrl: payload.gcodeUrl || existing.gcodeUrl,
-    printJobId: payload.printJobId || existing.printJobId,
-    requireApproval: typeof payload.requireApproval === 'boolean' ? payload.requireApproval : existing.requireApproval,
-    mode: payload.mode || existing.mode,
-    agent: payload.agent || existing.agent,
-    approved: typeof payload.approved === 'boolean' ? payload.approved : existing.approved
-  };
+def printer_file_name(job: dict, gcode_path: Path) -> str:
+    slug = re.sub(r'[^a-z0-9]+', '-', job.get('prompt', '').lower()).strip('-')[:24].strip('-') or 'model'
+    return f'{slug}-{job["id"][-6:]}-{time.strftime("%m%d%H%M%S")}{gcode_path.suffix}'
 
-  const updated = await saveJobUpdate(req.params.id, next);
-  res.json(updated);
-});
 
-app.get('*', (req, res) => {
-  res.sendFile(path.join(publicDir, 'index.html'));
-});
+def submit_to_prusa_connect(job: dict, gcode_path: Path) -> dict:
+    """Upload to Prusa Connect using the printer's API key (the legacy API PrusaSlicer's
+    "PrusaConnect" physical printer uses). That API can upload and start a print but cannot
+    report printer state, so progress has to be followed in Prusa Connect itself."""
+    api_key = os.environ.get('PRUSA_CONNECT_API_KEY')
+    if not api_key:
+        return {'status': 'ready_to_print', 'summary': 'Sliced. No printer is configured (PRUSA_CONNECT_API_KEY); download the file to print it.'}
 
-initializeDb().then(() => {
-  app.listen(PORT, () => {
-    console.log(`3D Model & Print server running on http://localhost:${PORT}`);
-  });
-}).catch((error) => {
-  console.error('Failed to initialize DB:', error);
-  process.exit(1);
-});
+    connect_url = os.environ.get('PRUSA_CONNECT_URL', 'https://connect.prusa3d.com').rstrip('/')
+    auto_start = os.environ.get('PRUSA_CONNECT_AUTO_START', 'true').lower() == 'true'
+    file_name = printer_file_name(job, gcode_path)
+
+    log(f'Uploading {file_name} to Prusa Connect (auto start: {auto_start})')
+    with open(gcode_path, 'rb') as handle:
+        response = requests.post(
+            f'{connect_url}/api/files/local',
+            headers={'X-Api-Key': api_key},
+            files={'file': (file_name, handle, 'application/octet-stream')},
+            data={'print': 'true' if auto_start else 'false', 'path': ''},
+            timeout=600,
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f'Prusa Connect upload failed ({response.status_code}): {response.text[:300]}')
+    log(f'Prusa Connect accepted {file_name}: {response.status_code} {response.text[:200]}')
+
+    if auto_start:
+        return {
+            'status': 'printing',
+            'summary': f'Sent to the printer via Prusa Connect as {file_name} and started. Follow progress at {connect_url}.',
+            'printJobId': file_name,
+        }
+    return {
+        'status': 'uploaded',
+        'summary': f'Uploaded to Prusa Connect as {file_name}. Start it from Prusa Connect or the printer.',
+        'printJobId': file_name,
+    }
+
+
+def is_placeholder(job: dict, gcode_path: Path) -> str | None:
+    code_path = current_dir(job['id']) / 'model_code.py'
+    if not code_path.exists() or code_path.read_text(encoding='utf-8').startswith(model_generator.PLACEHOLDER_CODE.splitlines()[0]):
+        return 'the model is a placeholder, not an AI-generated design'
+    with open(gcode_path, 'rb') as handle:
+        if handle.read(64).startswith(b'; placeholder gcode'):
+            return 'the G-code is a placeholder because PrusaSlicer was not found'
+    return None
+
+
+def process_job(job: dict):
+    update_job(job['id'], {'status': 'generating', 'summary': 'The laptop agent is designing the model.'})
+
+    generated = generate_model(job)
+    payload = publish_model(job['id'], generated['dir'])
+
+    if should_require_approval(job):
+        update_job(job['id'], {
+            **payload,
+            'status': 'awaiting_approval',
+            'summary': generated['summary'],
+            'requireApproval': True,
+            'mode': 'approval',
+        })
+        return
+
+    update_job(job['id'], {
+        **payload,
+        'status': 'approved',
+        'summary': f'{generated["summary"]} One-shot mode: exporting immediately.',
+        'requireApproval': False,
+        'mode': 'one-shot',
+        'approved': True,
+    })
+    complete_job(job)
+
+
+def complete_job(job: dict):
+    model_path = current_dir(job['id']) / 'model.stl'
+    if not model_path.exists():
+        log(f'No model found for {job["id"]}; generating one before export.')
+        generated = generate_model(job)
+        update_job(job['id'], publish_model(job['id'], generated['dir']))
+
+    gcode_path = export_gcode(job, model_path)
+    gcode_url = upload_artifact(job['id'], gcode_path)
+    archive_to_blob(model_path, f'{job["id"]}/model.stl')
+    archive_to_blob(gcode_path, f'{job["id"]}/{gcode_path.name}')
+
+    placeholder_reason = is_placeholder(job, gcode_path)
+    if placeholder_reason:
+        log(f'Not sending {job["id"]} to the printer: {placeholder_reason}.')
+        result = {'status': 'ready_to_print', 'summary': f'Sliced but not sent to the printer: {placeholder_reason}.'}
+    else:
+        result = submit_to_prusa_connect(job, gcode_path)
+
+    update_job(job['id'], {**result, 'gcodeUrl': gcode_url})
+
+
+def poll_for_work():
+    return get_json(f'{BASE_URL}/api/agent/jobs/next?status=queued,needs_revision,approved,exporting')
+
+
+def main():
+    freecad = find_freecad()
+    log(f'Agent {AGENT_ID} polling {BASE_URL}')
+    log(f'FreeCAD: {freecad or "NOT FOUND"}')
+    log(f'PrusaSlicer: {find_prusaslicer() or "NOT FOUND (placeholder G-code)"}'
+        + (f' with printer profile "{os.environ["PRUSASLICER_PRINTER_PROFILE"]}"' if os.environ.get('PRUSASLICER_PRINTER_PROFILE') else ''))
+    log(f'Azure OpenAI: {"configured" if model_generator.azure_openai_configured() else "not configured (placeholder models)"}')
+    if os.environ.get('PRUSA_CONNECT_API_KEY'):
+        auto_start = os.environ.get('PRUSA_CONNECT_AUTO_START', 'true').lower() == 'true'
+        log(f'Printer: Prusa Connect, {"prints start automatically" if auto_start else "upload only"}')
+    else:
+        log('Printer: not configured (sliced files are only offered for download)')
+
+    while True:
+        job = None
+        try:
+            job = poll_for_work()
+            if not job:
+                time.sleep(5)
+                continue
+
+            log(f'Processing job {job["id"]} ({job.get("status")}): {job["prompt"]}')
+            if job.get('status') in ('approved', 'exporting'):
+                complete_job(job)
+            else:
+                process_job(job)
+
+        except KeyboardInterrupt:
+            log('Laptop agent stopped by user.')
+            sys.exit(0)
+        except Exception as exc:  # noqa: BLE001
+            log(f'Job failed: {exc}')
+            if job:
+                try:
+                    update_job(job['id'], {'status': 'failed', 'summary': f'Failed: {str(exc)[:600]}'})
+                except Exception as update_exc:  # noqa: BLE001
+                    log(f'Could not report failure: {update_exc}')
+            time.sleep(10)
+
+
+if __name__ == '__main__':
+    main()
